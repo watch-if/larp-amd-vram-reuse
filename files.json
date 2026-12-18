@@ -1,0 +1,42 @@
+[
+  {
+    "path": "crates/larp-gpu/src/cardmem.rs",
+    "patchedBlob": "baa4189c4c4ab4b0419203d880b915809c68700b",
+    "isNew": false
+  },
+  {
+    "path": "crates/larp-gpu/src/heaps.rs",
+    "patchedBlob": "11e4e199cd5c055e9e3d67e4e753a709c5b7c4f7",
+    "isNew": false
+  },
+  {
+    "path": "crates/larp-gpu/src/host.rs",
+    "patchedBlob": "9eb023deae112c6d671f9d43708bb00cf6c87a53",
+    "isNew": false
+  },
+  {
+    "path": "crates/larp-gpu/src/ownedslab.rs",
+    "patchedBlob": "bfc3f0f296db8de27e07951824bbcfc21f738f9b",
+    "isNew": false
+  },
+  {
+    "path": "crates/larp-gpu/src/pipeline/manifest.rs",
+    "patchedBlob": "8a438fb9f44a2f06ea28e1f43a4c2ddb2d8fe247",
+    "isNew": false
+  },
+  {
+    "path": "crates/larp-gpu/src/shadow.rs",
+    "patchedBlob": "fdbbbe156b1b6d7e4169c314b9137b50c559ecbf",
+    "isNew": false
+  },
+  {
+    "path": "crates/larp-gpu/src/shadow/pressure.rs",
+    "patchedBlob": "664a8fd13a8e6982d0d6ed737fc295089463a0ca",
+    "isNew": true
+  },
+  {
+    "path": "crates/larp-gpu/src/shadow/pressure_policy.rs",
+    "patchedBlob": "4d46698fda55295cad85a5ae5e746c5b1fbe8744",
+    "isNew": true
+  }
+]

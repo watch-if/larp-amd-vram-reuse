@@ -1,0 +1,823 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 16463155b1764e0a354fe4640e96eabf72452cd6..baa4189c4c4ab4b0419203d880b915809c68700b 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -469,6 +469,41 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+         "card memory summary"
+     );
++    log_copy_usage(&a, f.used, f.budget);
++}
++
++/// Sample alongside the existing memory summary. Logical resource sizes
++/// can overlap the charged pools (e.g. an uploaded buffer in a slab) and
++/// exclude resources retained only by COM. Do not sum or subtract the
++/// categories as if they were independent residency measurements.
++fn log_copy_usage(a: &crate::hostmem::Account, used: u64, budget: u64) {
++    use crate::hostmem::{Place::Card, Pool};
++    let [mirror, hash, mapped] = crate::shadow::live_copy_bytes();
++    let [_, owned, _] = crate::shadow::owned_copies();
++    let [_, uploaded] = crate::shadow::uploaded_copies();
++    let [_, taken] = crate::shadow::taken_copies();
++    let (slab_live, slab_kept, slab_sparse) = crate::ownedslab::card_usage();
++    let [zeroed_attempted, zeroed_placed, zeroed_bytes, zeroed_reused] = crate::shadow::upload_zeroed_totals();
++    tracing::info!(
++        dxgi_local_usage_bytes = used,
++        dxgi_local_budget_bytes = budget,
++        copies_accounted_bytes = a.pools[Pool::Copies as usize][Card as usize],
++        alias_pool_accounted_bytes = a.pools[Pool::AliasPool as usize][Card as usize],
++        mirror_live_bytes = mirror,
++        writeback_hash_live_bytes = hash,
++        mapped_window_live_bytes = mapped,
++        gpu_owned_live_bytes = owned,
++        gpu_owned_taken_subset_bytes = taken,
++        uploaded_object_live_bytes = uploaded,
++        slab_live_aligned_bytes = slab_live,
++        slab_kept_bytes = slab_kept,
++        slab_sparse_heap_count = slab_sparse,
++        upload_zeroed_attempted_total = zeroed_attempted,
++        upload_zeroed_placed_total = zeroed_placed,
++        upload_zeroed_placed_bytes_total = zeroed_bytes,
++        upload_zeroed_reused_bytes_total = zeroed_reused,
++        "copy memory breakdown"
++    );
+ }
+ 
+ /// The streaming pressure's level now, for the menu and the panel.
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 5f78f66b88d329de393bfdcd8370289f92640b32..11e4e199cd5c055e9e3d67e4e753a709c5b7c4f7 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -162,6 +162,9 @@ struct Heap {
+     heap: ID3D12Heap,
+     /// Free pieces: offset to length, none touching another.
+     free: BTreeMap<u64, u64>,
++    /// End of the region already handed out. First fit grows this
++    /// monotonically, so its prefix has been handed out at least once.
++    used_end: u64,
+     /// Their bytes.
+     free_bytes: u64,
+     /// Its size ([`heap_size`]).
+@@ -227,14 +230,14 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
+ /// that empties goes by the rule for empty heaps, as any other.
+ #[track_caller]
+ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+-    let (heap, number, at, _) = take_mapped(device, kind, len)?;
++    let (heap, number, at, _, _) = take_mapped(device, kind, len)?;
+     Some((heap, number, at))
+ }
+ 
+ /// As [`take`], with the piece's address in the heap's mapping for a
+ /// [`Kind::Zeroed`] heap.
+ #[track_caller]
+-fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<*mut u8>)> {
++fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<*mut u8>, u64)> {
+     {
+         let mut pools = pools();
+         let pool = &mut pools[kind as usize];
+@@ -260,8 +263,13 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
+             // SAFETY: inside the heap's mapping.
+             let data = h.span.as_ref().map(|&(_, d)| unsafe { d.add(at as usize) });
+             let heap = h.heap.clone();
++            let reused = if kind == Kind::Zeroed {
++                note_used_range(&mut h.used_end, at, len)
++            } else {
++                0
++            };
+             pool.less_free(len);
+-            return Some((heap, i, at, data));
++            return Some((heap, i, at, data, reused));
+         }
+         if pool.refused {
+             return None;
+@@ -324,7 +332,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
+     if size > len {
+         free.insert(len, size - len);
+     }
+-    let made = Heap { heap: heap.clone(), span, free, free_bytes: size - len, size, empty_since: None };
++    let made = Heap { heap: heap.clone(), span, free, free_bytes: size - len, size, empty_since: None, used_end: len };
+     let mut pools = pools();
+     let pool = &mut pools[kind as usize];
+     pool.free += size - len;
+@@ -338,7 +346,13 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
+             pool.heaps.len() - 1
+         }
+     };
+-    Some((heap, number, 0, data))
++    Some((heap, number, 0, data, 0))
++}
++
++fn note_used_range(used_end: &mut u64, at: u64, len: u64) -> u64 {
++    let reused = used_end.saturating_sub(at).min(len);
++    *used_end = (*used_end).max(at + len);
++    reused
+ }
+ 
+ /// A buffer over the whole of `heap` (a GPU upload heap), mapped for
+@@ -648,7 +662,7 @@ fn place_in(
+ /// committed buffer of over 60 and up to 256 KiB 256 KiB of the card's
+ /// memory, and one up to 512 KiB 512 (`crate::vramtrace`'s test); placed,
+ /// it takes its size on 64 KiB. Larger ones cost their size committed.
+-const ZEROED_MOST: u64 = 512 << 10;
++pub(crate) const ZEROED_MOST: u64 = 512 << 10;
+ 
+ /// A buffer of `size` bytes in the card's memory for `pool`, unordered
+ /// access, starting in the common state and zeroed as a committed one is:
+@@ -660,11 +674,21 @@ const ZEROED_MOST: u64 = 512 << 10;
+ /// (`ExecuteCommandLists` orders what the CPU wrote before it).
+ #[track_caller]
+ pub(crate) fn zeroed_buffer(device: &ID3D12Device, pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
++    zeroed_buffer_usage(device, pool, size).map(|(buffer, _)| buffer)
++}
++
++/// Zeroed placement with the count of bytes cut from an old range.
++#[track_caller]
++pub(crate) fn zeroed_buffer_usage(
++    device: &ID3D12Device,
++    pool: crate::hostmem::Pool,
++    size: u64,
++) -> Option<(ID3D12Resource, u64)> {
+     let len = size.max(1).next_multiple_of(STEP);
+     if len > ZEROED_MOST || crate::residency::of(pool).is_some() || !zeroed_on(device) {
+         return None;
+     }
+-    let (heap, number, at, data) = take_mapped(device, Kind::Zeroed, len)?;
++    let (heap, number, at, data, reused) = take_mapped(device, Kind::Zeroed, len)?;
+     let Some(data) = data else {
+         give(Kind::Zeroed as usize, number, at, len);
+         return None;
+@@ -674,6 +698,22 @@ pub(crate) fn zeroed_buffer(device: &ID3D12Device, pool: crate::hostmem::Pool, s
+     // The write-combined stores done before the buffer is handed out.
+     std::sync::atomic::fence(Ordering::SeqCst);
+     place_in(device, Kind::Zeroed, pool, size, len, heap, number, at, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++        .map(|buffer| (buffer, reused))
++}
++
++#[cfg(test)]
++mod upload_reuse_accounting_tests {
++    use super::note_used_range;
++
++    #[test]
++    fn counts_only_previously_used_bytes_and_tracks_fresh_tail() {
++        let mut high = 0;
++        assert_eq!(note_used_range(&mut high, 0, 64), 0);
++        assert_eq!(note_used_range(&mut high, 0, 128), 64);
++        assert_eq!(note_used_range(&mut high, 64, 64), 64);
++        assert_eq!(note_used_range(&mut high, 128, 64), 0);
++        assert_eq!(high, 192);
++    }
+ }
+ 
+ /// Whether [`zeroed_buffer`] places: the host has GPU upload heaps, and
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6eac71bbacd04856607e5970109a16c1a1294b2c..9eb023deae112c6d671f9d43708bb00cf6c87a53 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -743,6 +743,7 @@ fn sweep() {
+     tick();
+     // Staged views, every few frames (`crate::descriptor::stage`).
+     crate::descriptor::stage::sweep();
++    crate::shadow::pressure::run();
+     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let now = now_ms();
+     let last = LAST.load(Ordering::Relaxed);
+@@ -1109,16 +1110,17 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+ 
+ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+     let started = STARTED.load(Ordering::Acquire);
+-    if started <= FINISHED.load(Ordering::Acquire) {
+-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+-        reap_now(bytes, object);
+-        return;
++    if started > FINISHED.load(Ordering::Acquire) {
++        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
++        // Like retire(), recheck after locking: the last bury may already have run.
++        if started > FINISHED.load(Ordering::Acquire) {
++            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
++            retired.push((started, bytes, Box::new(object)));
++            return;
++        }
+     }
+-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+-    RETIRED_RELEASE
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .push((started, bytes, Box::new(object)));
++    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
++    reap_now(bytes, object);
+ }
+ 
+ /// Immediately offloads an already-settled release-only object to `larp-reaper`
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index d51dd300606b2699077c1c420d7b6ddc3fa5bdde..bfc3f0f296db8de27e07951824bbcfc21f738f9b 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -26,7 +26,7 @@
+ //! kept never pass twice the most bytes of copies alive at once, the slack
+ //! and the heap being filled; a committed buffer each kept the bytes alive.
+ 
+-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex};
+ 
+ use windows::Win32::Graphics::Direct3D12::{
+@@ -49,17 +49,47 @@ const SLACK: u64 = 64 << 20;
+ struct Counts {
+     live: AtomicU64,
+     kept: AtomicU64,
++    // Signed because independent books can publish transitions out of order.
++    sparse: AtomicI64,
++}
++
++impl Counts {
++    fn usage(&self) -> (u64, u64, u64) {
++        let live = self.live.load(Relaxed);
++        let kept = self.kept.load(Relaxed);
++        let sparse = (self.sparse.load(Relaxed).max(0) as u64).min(kept / HEAP);
++        (live, kept, sparse)
++    }
++}
++
++/// Aligned bytes of live placements, tracked heap bytes, and count of
++/// nonempty heaps with at most 1 MiB of live placements. Includes the
++/// active heap; this is not COM lifetime or a count of reclaimable heaps.
++pub(crate) fn card_usage() -> (u64, u64, u64) {
++    COUNTS.usage()
+ }
+ 
+ static COUNTS: Counts = Counts {
+     live: AtomicU64::new(0),
+     kept: AtomicU64::new(0),
++    sparse: AtomicI64::new(0),
+ };
+ 
+ /// A heap's share of `Counts::kept`, given back when the last copy in it
+ /// and the heap's turn as the one placed in are over.
+ struct Book {
+     counts: &'static Counts,
++    live: AtomicU64,
++}
++
++impl Book {
++    fn record_sparse_transition(&self, before: u64, after: u64) {
++        let sparse = |bytes| i64::from(bytes != 0 && bytes <= LARGEST);
++        let delta = sparse(after) - sparse(before);
++        if delta != 0 {
++            self.counts.sparse.fetch_add(delta, Relaxed);
++        }
++    }
+ }
+ 
+ impl Drop for Book {
+@@ -75,9 +105,20 @@ pub(crate) struct Placed {
+     bytes: u64,
+ }
+ 
++impl Placed {
++    fn new(book: Arc<Book>, bytes: u64) -> Self {
++        book.counts.live.fetch_add(bytes, Relaxed);
++        let before = book.live.fetch_add(bytes, Relaxed);
++        book.record_sparse_transition(before, before + bytes);
++        Self { book, bytes }
++    }
++}
++
+ impl Drop for Placed {
+     fn drop(&mut self) {
+         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
++        let before = self.book.live.fetch_sub(self.bytes, Relaxed);
++        self.book.record_sparse_transition(before, before - self.bytes);
+     }
+ }
+ 
+@@ -128,11 +169,7 @@ impl<H: Clone> Slabs<H> {
+             && let Some((at, end)) = fit(n.next, bytes)
+         {
+             n.next = end;
+-            counts.live.fetch_add(bytes, Relaxed);
+-            let placed = Placed {
+-                book: n.book.clone(),
+-                bytes,
+-            };
++            let placed = Placed::new(n.book.clone(), bytes);
+             return Some((n.heap.clone(), at, placed));
+         }
+         // The last heap is let go here: the copies in it hold it.
+@@ -142,13 +179,9 @@ impl<H: Clone> Slabs<H> {
+         }
+         let heap = make()?;
+         counts.kept.fetch_add(HEAP, Relaxed);
+-        let book = Arc::new(Book { counts });
++        let book = Arc::new(Book { counts, live: AtomicU64::new(0) });
+         let (at, end) = fit(0, bytes)?;
+-        counts.live.fetch_add(bytes, Relaxed);
+-        let placed = Placed {
+-            book: book.clone(),
+-            bytes,
+-        };
++        let placed = Placed::new(book.clone(), bytes);
+         self.now = Some(Now {
+             heap: heap.clone(),
+             next: end,
+@@ -164,6 +197,7 @@ impl<H: Clone> Slabs<H> {
+ static SHARED_COUNTS: Counts = Counts {
+     live: AtomicU64::new(0),
+     kept: AtomicU64::new(0),
++    sparse: AtomicI64::new(0),
+ };
+ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
+ static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+@@ -305,6 +339,27 @@ mod tests {
+         assert_eq!(c.kept.load(Relaxed), 0);
+     }
+ 
++    #[test]
++    fn copy_heap_bytes_separate_live_ranges_from_sparse_heaps() {
++        let mut slabs = Slabs::<u32> { counts: counts(), now: None };
++        let c = slabs.counts;
++        assert_eq!(c.usage(), (0, 0, 0));
++        let a = slabs.place(1, || Some(1)).unwrap();
++        let b = slabs.place(LARGEST, || unreachable!()).unwrap();
++        assert_eq!(c.usage(), (ALIGN + LARGEST, HEAP, 0));
++        slabs.now = None;
++        let d = slabs.place(LARGEST, || Some(2)).unwrap();
++        assert_eq!(c.usage(), (ALIGN + 2 * LARGEST, 2 * HEAP, 1));
++        drop(b);
++        assert_eq!(c.usage(), (ALIGN + LARGEST, 2 * HEAP, 2));
++        drop(a);
++        assert_eq!(c.usage(), (LARGEST, HEAP, 1));
++        drop(d);
++        assert_eq!(c.usage(), (0, HEAP, 0)); // empty active heap isn't pinned
++        slabs.now = None;
++        assert_eq!(c.usage(), (0, 0, 0));
++    }
++
+     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
+     /// later (never for `None`), and checks after each that the heaps kept
+     /// stay within twice the most copies alive so far, the slack and the
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index b001615214a715918c0dea0689686b87c12ca828..8a438fb9f44a2f06ea28e1f43a4c2ddb2d8fe247 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -56,6 +56,7 @@ const RECORD: usize = 32;
+ /// runtime knobs, logging, UI/presentation toggles, stall and crash
+ /// diagnostics, and this switch itself.
+ const RUNTIME_ONLY: &[&str] = &[
++    "LARP_PLACE_DEMOTE",
+     "LARP_UPLOAD_ARENA_SHARED",
+     "LARP_UPLOAD_ARENA_AHEAD",
+     "LARP_HEAP_GROW_ONE",
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 0dce86eb07bd3f0d2730ab4b731e793ee36e3439..fdbbbe156b1b6d7e4169c314b9137b50c559ecbf 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -54,6 +54,8 @@ use crate::host::{HostList, host};
+ 
+ /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
+ mod objdirect;
++mod pressure_policy;
++pub(crate) mod pressure;
+ 
+ /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+ pub(crate) fn object_direct_line(frames: f64) {
+@@ -336,6 +338,17 @@ pub(crate) fn card_stats() -> [u64; 10] {
+     out
+ }
+ 
++/// Logical live mirror, writeback hash and mapped window bytes. Read only:
++/// unlike card_stats, this neither takes the per-frame counters nor walks
++/// the list of copies.
++pub(crate) fn live_copy_bytes() -> [u64; 3] {
++    [
++        CARD_BYTES[0].load(Ordering::Relaxed),
++        CARD_BYTES[1].load(Ordering::Relaxed),
++        MAPPED[0].load(Ordering::Relaxed),
++    ]
++}
++
+ /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
+ /// for each 64 KiB piece (a copy that does not start on a piece boundary
+ /// has one piece more).
+@@ -2008,6 +2021,48 @@ pub(crate) fn taken_copies() -> [u64; 2] {
+ /// [`OWNED_LIVE`].
+ static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++#[cfg(test)]
++mod upload_reuse_tests {
++    use super::try_zeroed_upload;
++
++    #[test]
++    fn only_opted_in_nonempty_small_uploads_can_change_path() {
++        assert!(!try_zeroed_upload(false, 64 << 10));
++        assert!(!try_zeroed_upload(true, 0));
++        assert!(try_zeroed_upload(true, 64 << 10));
++        assert!(try_zeroed_upload(true, 512 << 10));
++        assert!(!try_zeroed_upload(true, (512 << 10) + 1));
++    }
++}
++
++/// Attempts, successful pooled allocations, their bytes, and the subset
++/// of those bytes cut from a previously used range.
++static UPLOAD_ZEROED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++pub(crate) fn upload_zeroed_totals() -> [u64; 4] {
++    std::array::from_fn(|i| UPLOAD_ZEROED[i].load(Ordering::Relaxed))
++}
++
++fn try_zeroed_upload(enabled: bool, size: u64) -> bool {
++    enabled && size != 0 && size <= crate::heaps::ZEROED_MOST
++}
++
++fn zeroed_upload(size: u64) -> Option<ID3D12Resource> {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let enabled = pressure::enabled()
++        && crate::perf_flags::env_bool(&ON, "LARP_UPLOAD_ZEROED_REUSE", "reuse zeroed slots for small uploaded objects");
++    if !try_zeroed_upload(enabled, size) {
++        return None;
++    }
++    UPLOAD_ZEROED[0].fetch_add(1, Ordering::Relaxed);
++    let (resource, reused_bytes) =
++        crate::heaps::zeroed_buffer_usage(&host()?.device, crate::hostmem::Pool::Copies, size)?;
++    UPLOAD_ZEROED[1].fetch_add(1, Ordering::Relaxed);
++    UPLOAD_ZEROED[2].fetch_add(size, Ordering::Relaxed);
++    UPLOAD_ZEROED[3].fetch_add(reused_bytes, Ordering::Relaxed);
++    Some(resource)
++}
++
+ /// For the buffer objects' lines: [`UPLOADED_LIVE`].
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ pub(crate) fn uploaded_copies() -> [u64; 2] {
+@@ -2358,7 +2413,7 @@ impl Shadow {
+     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
+     /// after the idle time from its last use.
+     pub(crate) fn used_again(&self) {
+-        if self.window {
++        if self.window || (self.card.is_some() && pressure::enabled()) {
+             crate::host::note_used(&self.used);
+         }
+     }
+@@ -2399,6 +2454,7 @@ impl Shadow {
+     /// and what the title declared (diagnostics, `crate::askwhy`).
+     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
++        if self.card.is_some() && pressure::enabled() { crate::host::note_used(&self.used); }
+         self.place.asked(ask.who());
+         // The layer's card buffer: only held.
+         if self.owned {
+@@ -2482,6 +2538,7 @@ impl Shadow {
+     /// the list is reset.
+     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
++        if self.card.is_some() && pressure::enabled() { crate::host::note_used(&self.used); }
+         self.place.asked(ask.who());
+         if self.owned {
+             self.owned_use(list, address, len, ask);
+@@ -2815,10 +2872,16 @@ impl Shadow {
+         };
+         let (buffer, object_direct, slab) = match direct {
+             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+-            None => match crate::ownedslab::shadow_buffer(size, false) {
+-                Some((buffer, placed)) => (buffer, None, Some(placed)),
+-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+-            },
++            None => {
++                if let Some(buffer) = zeroed_upload(size) {
++                    (buffer, None, None)
++                } else {
++                    match crate::ownedslab::shadow_buffer(size, false) {
++                        Some((buffer, placed)) => (buffer, None, Some(placed)),
++                        None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
++                    }
++                }
++            }
+         };
+         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+         // SAFETY: a live buffer.
+diff --git a/crates/larp-gpu/src/shadow/pressure.rs b/crates/larp-gpu/src/shadow/pressure.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..664a8fd13a8e6982d0d6ed737fc295089463a0ca
+--- /dev/null
++++ b/crates/larp-gpu/src/shadow/pressure.rs
+@@ -0,0 +1,227 @@
++use super::*;
++use pressure_policy::{MIB, SizeSkip, batch_skip, pressure_step, scan};
++
++const SCAN_PER_TABLE: usize = 128;
++
++
++#[derive(Debug, Default)]
++struct Counts {
++    pressure_checks: u32,
++    scan_passes: u32,
++    ram_low: u32,
++    ram_unknown: u32,
++    previous_retirement_pending: u32,
++    titles_busy: u32,
++    loose_busy: u32,
++    titles_seen: u32,
++    loose_seen: u32,
++    no_shadow: u32,
++    special_entry: u32,
++    no_card: u32,
++    special_copy: u32,
++    arc_held: u32,
++    hot: u32,
++    dirty: u32,
++    sent: u32,
++    writeback_pending: u32,
++    in_flight: u32,
++    write_snapshot: u32,
++    descriptor_held: u32,
++    eligible: u32,
++    zero_size: u32,
++    over_batch_limit: u32,
++    over_remaining_batch: u32,
++}
++
++impl Counts {
++    fn skip_size(&mut self, size: u64, goal: u64, scheduled: u64) -> bool {
++        match batch_skip(size, goal.saturating_sub(scheduled)) {
++            None => return false,
++            Some(SizeSkip::Zero) => self.zero_size += 1,
++            Some(SizeSkip::TooLarge) if size > 64 * MIB => self.over_batch_limit += 1,
++            Some(SizeSkip::TooLarge) => self.over_remaining_batch += 1,
++        }
++        true
++    }
++}
++
++#[derive(Default)]
++struct State {
++    last: u64,
++    last_log: u64,
++    retired_at: u64,
++    over_since: Option<u64>,
++    active: bool,
++    titles: Option<(u64, usize)>,
++    loose: Option<(u64, u64)>,
++    counts: Option<Counts>,
++}
++
++pub(super) fn enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("LARP_PLACE_DEMOTE").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
++}
++
++pub(crate) fn run() {
++    if !enabled() {
++        return;
++    }
++    static STATE: Mutex<State> = Mutex::new(State {
++        last: 0, last_log: 0, retired_at: 0, over_since: None, active: false, titles: None, loose: None, counts: None,
++    });
++    let Ok(mut s) = STATE.try_lock() else { return };
++    let now = crate::host::now_ms();
++    if now.saturating_sub(s.last) < 500 {
++        return;
++    }
++    if now.saturating_sub(s.last) > 1000 {
++        s.over_since = None; // Sampling paused; don't count the unsampled gap.
++    }
++    s.last = now;
++    let Some(f) = crate::cardmem::figures() else {
++        s.active = false;
++        s.over_since = None;
++        return;
++    };
++    let (active, goal) = pressure_step(s.active, f.used, f.target());
++    s.active = active;
++    if f.used > f.system && f.system != 0 {
++        s.over_since.get_or_insert(now);
++    } else {
++        s.over_since = None;
++    }
++    if goal == 0 {
++        return;
++    }
++    let s: &mut State = &mut s;
++    let clock = std::time::Instant::now();
++    let ram = crate::host::available_physical_ram();
++    let mut gone = Vec::new();
++    let mut scheduled = 0;
++    // Cold misses may be rebuilt in system memory; leave a minimum reserve.
++    let counts = s.counts.get_or_insert_with(Counts::default);
++    counts.pressure_checks += 1;
++    if s.retired_at > crate::host::finished() {
++        counts.previous_retirement_pending += 1;
++    } else if let Some(free) = ram {
++        if free >= 1024 * MIB {
++            counts.scan_passes += 1;
++            take_titles(&mut s.titles, goal, &mut scheduled, &mut gone, counts);
++            if scheduled < goal {
++                take_loose(&mut s.loose, goal, &mut scheduled, &mut gone, counts);
++            }
++        } else {
++            counts.ram_low += 1;
++        }
++    } else {
++        counts.ram_unknown += 1;
++    }
++    let copies = gone.len();
++    if copies != 0 { s.retired_at = crate::host::started(); }
++    for copy in gone {
++        LET_GO[0].fetch_add(1, Ordering::Relaxed);
++        LET_GO[1].fetch_add(copy.len, Ordering::Relaxed);
++        // The map no longer publishes this copy; the normal submission
++        // serial/reaper path retains it until in-flight GPU work finishes.
++        crate::host::retire_release(copy.len as usize, copy);
++    }
++    if scheduled != 0 || now.saturating_sub(s.last_log) >= 15_000 {
++        s.last_log = now;
++        let scan_counts = s.counts.take().unwrap_or_default();
++        tracing::info!(
++            used_mib = f.used / MIB, budget_mib = f.system / MIB,
++            target_mib = f.target() / MIB, available_ram_mib = ram.map(|n| n / MIB),
++            observed_over_budget_ms = s.over_since.map_or(0, |start| now.saturating_sub(start)),
++            scan_passes = scan_counts.scan_passes, vram_scan = ?scan_counts, copies, scheduled_bytes = scheduled, elapsed_us = clock.elapsed().as_micros() as u64,
++            "card memory: cold-copy retirement (not reclaimed DXGI bytes)"
++        );
++    }
++}
++
++
++fn candidate(copy: &Arc<Shadow>, counts: &mut Counts) -> Option<(u64, u64)> {
++    // Preserve the old predicates and their short-circuit order.
++    macro_rules! reject_if {
++        ($reason:ident, $predicate:expr) => {
++            if $predicate {
++                counts.$reason += 1;
++                return None;
++            }
++        };
++    }
++    let Some(card) = copy.card.as_ref() else {
++        counts.no_card += 1;
++        return None;
++    };
++    let used = copy.used.load(Ordering::Relaxed);
++    reject_if!(special_copy, copy.owned || copy.mapped || copy.fed || copy.pieces
++        || copy.slab.is_some() || copy.uploaded.is_some() || copy.readback.is_some());
++    reject_if!(arc_held, Arc::strong_count(copy) != 1);
++    reject_if!(hot, !crate::host::long_ago(used, 30_000, 16)
++        || copy.place.recent(crate::frame::current()));
++    reject_if!(dirty, card.has_dirty.load(Ordering::Acquire)
++        || !card.dirty.try_lock().is_ok_and(|x| x.is_empty()));
++    reject_if!(sent, !card.sent.try_lock().is_ok_and(|x| x.is_empty()));
++    reject_if!(writeback_pending, !copy.pending.try_lock().is_ok_and(|x| x.is_empty()));
++    reject_if!(in_flight, !copy.flights.try_lock().is_ok_and(|x| x.0.is_empty()));
++    reject_if!(write_snapshot, !card.before.try_lock().is_ok_and(|x| x.is_none()));
++    reject_if!(descriptor_held, crate::host::references(&copy.buffer) != 1);
++    counts.eligible += 1;
++    Some((used, card.size))
++}
++
++fn take_titles(cursor: &mut Option<(u64, usize)>, goal: u64, scheduled: &mut u64, gone: &mut Vec<Arc<Shadow>>, counts: &mut Counts) {
++    let Ok(mut map) = BUFFERS.try_write() else { counts.titles_busy += 1; return };
++    let mut picks = Vec::new();
++    scan(&map, cursor, SCAN_PER_TABLE, |key, entry| {
++        counts.titles_seen += 1;
++        if entry.taken || entry.upload || entry.object.is_some() {
++            counts.special_entry += 1;
++            return;
++        }
++        let Some(copy) = entry.shadow.as_ref() else {
++            counts.no_shadow += 1;
++            return;
++        };
++        if let Some((used, size)) = candidate(copy, counts) {
++            picks.push((used, key, size));
++        }
++    });
++    picks.sort_unstable();
++    for (_, key, size) in picks {
++        if counts.skip_size(size, goal, *scheduled) {
++            continue;
++        }
++        // Match buffers_mut: invalidate thread-local lookup answers before removal.
++        OPENED.fetch_add(1, Ordering::Release);
++        if let Some(entry) = map.get_mut(&key)
++            && let Some(copy) = entry.shadow.take()
++        {
++            crate::descriptor::stage::changed(key.0, entry.end);
++            *scheduled += size;
++            gone.push(copy);
++        }
++    }
++}
++
++fn take_loose(cursor: &mut Option<(u64, u64)>, goal: u64, scheduled: &mut u64, gone: &mut Vec<Arc<Shadow>>, counts: &mut Counts) {
++    let Ok(mut map) = LOOSE.try_lock() else { counts.loose_busy += 1; return };
++    let mut picks = Vec::new();
++    scan(&map, cursor, SCAN_PER_TABLE, |key, copy| {
++        counts.loose_seen += 1;
++        if let Some((used, size)) = candidate(copy, counts) {
++            picks.push((used, key, size));
++        }
++    });
++    picks.sort_unstable();
++    for (_, key, size) in picks {
++        if counts.skip_size(size, goal, *scheduled) {
++            continue;
++        }
++        if let Some(copy) = map.remove(&key) {
++            crate::descriptor::stage::changed(key.0, key.0 + key.1);
++            *scheduled += size;
++            gone.push(copy);
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow/pressure_policy.rs b/crates/larp-gpu/src/shadow/pressure_policy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d46698fda55295cad85a5ae5e746c5b1fbe8744
+--- /dev/null
++++ b/crates/larp-gpu/src/shadow/pressure_policy.rs
+@@ -0,0 +1,89 @@
++use std::collections::BTreeMap;
++use std::ops::Bound::{Excluded, Unbounded};
++
++pub(super) const MIB: u64 = 1 << 20;
++
++// Enter at the layer's existing high-water mark; leave 128 MiB of hysteresis.
++pub(super) fn pressure_step(active: bool, used: u64, high: u64) -> (bool, u64) {
++    if high == 0 || (!active && used <= high) {
++        return (false, 0);
++    }
++    let excess = used.saturating_sub(high.saturating_sub(128 * MIB));
++    (excess != 0, excess.min(64 * MIB))
++}
++
++// Resume following the last visited key, even if that key was removed.
++pub(super) fn scan<K: Copy + Ord, V>(
++    map: &BTreeMap<K, V>, cursor: &mut Option<K>, limit: usize, mut visit: impl FnMut(K, &V),
++) {
++    let start = cursor.map_or(Unbounded, Excluded);
++    let mut count = 0;
++    for (&key, value) in map.range((start, Unbounded)).take(limit) {
++        *cursor = Some(key);
++        count += 1;
++        visit(key, value);
++    }
++    if count < limit {
++        *cursor = None;
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const TARGET: u64 = 10_000 * MIB;
++
++    #[test]
++    fn pressure_uses_two_watermarks_and_caps_the_batch() {
++        assert_eq!(pressure_step(false, TARGET, TARGET), (false, 0));
++        assert_eq!(pressure_step(false, TARGET + 500 * MIB, TARGET), (true, 64 * MIB));
++        assert_eq!(pressure_step(true, TARGET - 120 * MIB, TARGET), (true, 8 * MIB));
++        assert_eq!(pressure_step(true, TARGET - 128 * MIB, TARGET), (false, 0));
++        assert_eq!(pressure_step(true, TARGET, 0), (false, 0));
++    }
++
++    #[test]
++    fn scan_is_bounded_advances_and_wraps() {
++        use std::collections::BTreeMap;
++        let map = (0..10).map(|k| (k, k)).collect::<BTreeMap<_, _>>();
++        let mut cursor = None;
++        for expected in [[0, 1, 2], [3, 4, 5], [6, 7, 8]] {
++            let mut seen = Vec::new();
++            scan(&map, &mut cursor, 3, |key, _| seen.push(key));
++            assert_eq!(seen, expected);
++        }
++        let mut seen = Vec::new();
++        scan(&map, &mut cursor, 3, |key, _| seen.push(key));
++        assert_eq!(seen, [9]);
++        scan(&map, &mut cursor, 3, |key, _| seen.push(key));
++        assert_eq!(seen, [9, 0, 1, 2]);
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn records_distinct_size_rejections() {
++    assert_eq!(batch_skip(0, 64 * MIB), Some(SizeSkip::Zero));
++    assert_eq!(batch_skip(65 * MIB, 64 * MIB), Some(SizeSkip::TooLarge));
++    assert_eq!(batch_skip(8 * MIB, 7 * MIB), Some(SizeSkip::TooLarge));
++    assert_eq!(batch_skip(64 * MIB, 64 * MIB), None);
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum SizeSkip {
++    Zero,
++    TooLarge,
++}
++
++// Same two predicates as the original batch admission guard.
++pub(super) fn batch_skip(size: u64, remaining: u64) -> Option<SizeSkip> {
++    if size == 0 {
++        Some(SizeSkip::Zero)
++    } else if size > remaining {
++        Some(SizeSkip::TooLarge)
++    } else {
++        None
++    }
++}
